@@ -18,7 +18,7 @@ import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-enum class ToolMode { ORBIT, GRAB, SMOOTH, INFLATE }
+enum class ToolMode { ORBIT, GRAB, SMOOTH, INFLATE, DEFLATE, SCALE }
 
 class ViewportView(context: Context) : GLSurfaceView(context) {
     val renderer = PlayerRenderer()
@@ -70,10 +70,10 @@ class ViewportView(context: Context) : GLSurfaceView(context) {
                             strokeStarted = true
                         }
                         renderer.applySculpt(
-                            normX = (event.x / width) * 2f - 1f,
-                            normY = 1f - (event.y / height) * 2f,
-                            dx = dx / width,
-                            dy = -dy / height,
+                            normX = (event.x / width.coerceAtLeast(1)) * 2f - 1f,
+                            normY = 1f - (event.y / height.coerceAtLeast(1)) * 2f,
+                            dx = dx / width.coerceAtLeast(1),
+                            dy = -dy / height.coerceAtLeast(1),
                             mode = toolMode,
                             radius = brushRadius,
                             strength = brushStrength,
@@ -92,13 +92,17 @@ class PlayerRenderer : GLSurfaceView.Renderer {
     private var textureId = 0
     private var pendingBitmap: Bitmap? = null
     private var mesh: DffMesh? = null
+    private var originalVerts: FloatArray? = null
     private var vertexBuffer: FloatBuffer? = null
     private var indexBuffer: IntBuffer? = null
 
     var wireframe = false
-    private var yaw = 20f
+    private var yaw = 0f
     private var pitch = 10f
-    private var distance = 3.2f
+    private var distance = 3.0f
+    private var centerX = 0f
+    private var centerY = 0f
+    private var centerZ = 0f
 
     private val proj = FloatArray(16)
     private val view = FloatArray(16)
@@ -106,7 +110,31 @@ class PlayerRenderer : GLSurfaceView.Renderer {
 
     fun setMesh(newMesh: DffMesh) {
         mesh = newMesh
+        originalVerts = newMesh.vertices.copyOf()
+        recomputeBoundsAndFrame(newMesh.vertices)
         uploadBuffers()
+    }
+
+    private fun recomputeBoundsAndFrame(v: FloatArray) {
+        if (v.isEmpty()) return
+        var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
+        var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+        var minZ = Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
+        for (i in v.indices step 3) {
+            val gx = v[i]
+            val gy = v[i + 2]
+            val gz = -v[i + 1]
+            if (gx < minX) minX = gx; if (gx > maxX) maxX = gx
+            if (gy < minY) minY = gy; if (gy > maxY) maxY = gy
+            if (gz < minZ) minZ = gz; if (gz > maxZ) maxZ = gz
+        }
+        centerX = (minX + maxX) * 0.5f
+        centerY = (minY + maxY) * 0.5f
+        centerZ = (minZ + maxZ) * 0.5f
+        val size = maxOf(maxX - minX, maxY - minY, maxZ - minZ).coerceAtLeast(0.2f)
+        distance = (size * 1.9f).coerceIn(0.6f, 12.0f)
+        yaw = 0f
+        pitch = 8f
     }
 
     fun setPreviewBitmap(bitmap: Bitmap) {
@@ -121,13 +149,22 @@ class PlayerRenderer : GLSurfaceView.Renderer {
         if (mesh?.undo() == true) uploadBuffers()
     }
 
+    fun resetToOriginal() {
+        val m = mesh ?: return
+        val orig = originalVerts ?: return
+        m.saveUndo()
+        orig.copyInto(m.vertices)
+        recomputeBoundsAndFrame(m.vertices)
+        uploadBuffers()
+    }
+
     fun orbit(dYaw: Float, dPitch: Float) {
         yaw += dYaw
         pitch = (pitch + dPitch).coerceIn(-80f, 80f)
     }
 
     fun zoom(delta: Float) {
-        distance = (distance - delta).coerceIn(1.0f, 10.0f)
+        distance = (distance - delta).coerceIn(0.3f, 20.0f)
     }
 
     fun applySculpt(
@@ -142,8 +179,21 @@ class PlayerRenderer : GLSurfaceView.Renderer {
     ) {
         val m = mesh ?: return
         val v = m.vertices
-        val targetX = normX * 0.8f
-        val targetZ = normY * 1.1f
+
+        if (mode == ToolMode.SCALE) {
+            val factor = (1f + dy * strength * 4f).coerceIn(0.95f, 1.05f)
+            for (i in 0 until m.vertexCount) {
+                val idx = i * 3
+                v[idx] *= factor
+                v[idx + 1] *= factor
+                v[idx + 2] *= factor
+            }
+            uploadBuffers()
+            return
+        }
+
+        val targetX = centerX + normX * (distance * 0.35f)
+        val targetZ = centerY + normY * (distance * 0.45f)
 
         for (i in 0 until m.vertexCount) {
             val idx = i * 3
@@ -172,11 +222,16 @@ class PlayerRenderer : GLSurfaceView.Renderer {
                     v[idx] += (vx / len) * strength * 0.2f * falloff
                     v[idx + 1] += (vy / len) * strength * 0.2f * falloff
                 }
+                ToolMode.DEFLATE -> {
+                    val len = sqrt(vx * vx + vy * vy + 0.0001f)
+                    v[idx] -= (vx / len) * strength * 0.2f * falloff
+                    v[idx + 1] -= (vy / len) * strength * 0.2f * falloff
+                }
                 ToolMode.SMOOTH -> {
                     v[idx] *= (1f - 0.05f * strength * falloff)
                     v[idx + 1] *= (1f - 0.05f * strength * falloff)
                 }
-                ToolMode.ORBIT -> Unit
+                else -> Unit
             }
         }
         uploadBuffers()
@@ -207,7 +262,7 @@ class PlayerRenderer : GLSurfaceView.Renderer {
             out float vShade;
             void main() {
                 gl_Position = uMvp * vec4(aPos.x, aPos.z, -aPos.y, 1.0);
-                vShade = clamp(0.45 + (aPos.z + 1.0) * 0.3, 0.25, 1.0);
+                vShade = clamp(0.45 + (aPos.z + 1.0) * 0.28, 0.28, 1.0);
             }
         """.trimIndent()
         val fShader = """
@@ -229,7 +284,7 @@ class PlayerRenderer : GLSurfaceView.Renderer {
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         GLES30.glViewport(0, 0, width, height)
-        Matrix.perspectiveM(proj, 0, 45f, width.toFloat() / height.coerceAtLeast(1), 0.1f, 100f)
+        Matrix.perspectiveM(proj, 0, 45f, width.toFloat() / height.coerceAtLeast(1), 0.05f, 150f)
     }
 
     override fun onDrawFrame(gl: GL10?) {
@@ -246,10 +301,10 @@ class PlayerRenderer : GLSurfaceView.Renderer {
 
         val radY = Math.toRadians(yaw.toDouble())
         val radP = Math.toRadians(pitch.toDouble())
-        val cx = (distance * cos(radP) * sin(radY)).toFloat()
-        val cy = (distance * sin(radP)).toFloat()
-        val cz = (distance * cos(radP) * cos(radY)).toFloat()
-        Matrix.setLookAtM(view, 0, cx, cy, cz, 0f, 0f, 0f, 0f, 1f, 0f)
+        val cx = centerX + (distance * cos(radP) * sin(radY)).toFloat()
+        val cy = centerY + (distance * sin(radP)).toFloat()
+        val cz = centerZ + (distance * cos(radP) * cos(radY)).toFloat()
+        Matrix.setLookAtM(view, 0, cx, cy, cz, centerX, centerY, centerZ, 0f, 1f, 0f)
         Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
 
         GLES30.glUseProgram(program)
