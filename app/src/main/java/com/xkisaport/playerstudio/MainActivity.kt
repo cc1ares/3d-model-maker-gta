@@ -18,7 +18,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -59,12 +62,19 @@ class MainActivity : ComponentActivity() {
 fun PlayerStudioScreen() {
     val context = LocalContext.current
     val gameDir = remember { File(RwFiles.DEFAULT_GAME_PATH) }
-    val imgFile = remember { File(gameDir, "models/player.img") }
+    val gta3Img = remember { File(gameDir, "models/gta3.img") }
+    val playerImg = remember { File(gameDir, "models/player.img") }
     val backupDir = remember { File(gameDir, "backup_player") }
 
-    var status by remember { mutableStateOf("Siap. Sambung ke /sdcard/XkiSaPort/") }
+    // Default langsung ke Peds/NPC (1 badan utuh di gta3.img)
+    var useNpcArchive by remember { mutableStateOf(true) }
+    val activeImg = if (useNpcArchive) gta3Img else playerImg
+
+    var status by remember { mutableStateOf("Siap. Pilih sumber lalu tekan Muat Game.") }
     var dffEntries by remember { mutableStateOf(listOf<ImgEntry>()) }
+    var searchQuery by remember { mutableStateOf("") }
     var selectedEntry by remember { mutableStateOf<ImgEntry?>(null) }
+    var targetReplaceName by remember { mutableStateOf("") }
     var currentMesh by remember { mutableStateOf<DffMesh?>(null) }
     var viewportRef by remember { mutableStateOf<ViewportView?>(null) }
 
@@ -82,6 +92,11 @@ fun PlayerStudioScreen() {
     var texOffsetX by remember { mutableFloatStateOf(0f) }
     var texOffsetY by remember { mutableFloatStateOf(0f) }
     var texSize by remember { mutableIntStateOf(512) }
+
+    val filteredEntries = remember(dffEntries, searchQuery) {
+        if (searchQuery.isBlank()) dffEntries
+        else dffEntries.filter { it.name.contains(searchQuery.trim(), ignoreCase = true) }
+    }
 
     val adjustedBmp = remember(sourceBmp, texScale, texRotate, texBrightness, texContrast, texOffsetX, texOffsetY, texSize) {
         val src = sourceBmp ?: return@remember null
@@ -111,7 +126,7 @@ fun PlayerStudioScreen() {
         if (uri != null) {
             context.contentResolver.openInputStream(uri)?.use { stream ->
                 sourceBmp = BitmapFactory.decodeStream(stream)
-                status = "Gambar dimuat. Sesuaikan di slider lalu Simpan ModLoader."
+                status = "Gambar dimuat. Sesuaikan di slider lalu Simpan."
             }
         }
     }
@@ -128,31 +143,54 @@ fun PlayerStudioScreen() {
 
         Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FilterChip(
+                selected = useNpcArchive,
+                onClick = { useNpcArchive = true; dffEntries = emptyList(); selectedEntry = null },
+                label = { Text("Peds/NPC (1 Badan)", maxLines = 1) }
+            )
+            FilterChip(
+                selected = !useNpcArchive,
+                onClick = { useNpcArchive = false; dffEntries = emptyList(); selectedEntry = null },
+                label = { Text("CJ Parts", maxLines = 1) }
+            )
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Button(onClick = {
-                val all = RwFiles.parseImgEntries(imgFile)
+                val all = RwFiles.parseImgEntries(activeImg)
                 dffEntries = all.filter { it.name.endsWith(".dff", ignoreCase = true) }
                 status = if (dffEntries.isEmpty()) {
-                    "player.img tidak ditemukan di ${imgFile.absolutePath}"
+                    "${activeImg.name} tidak ditemukan di ${activeImg.absolutePath}"
                 } else {
-                    "Ditemukan ${dffEntries.size} model .dff"
+                    "Dimuat ${dffEntries.size} model dari ${activeImg.name}"
                 }
-            }) { Text("Muat Game") }
+            }) { Text("Muat Game", maxLines = 1) }
 
             OutlinedButton(onClick = {
-                val ok = RwFiles.restoreBackup(imgFile, backupDir)
-                status = if (ok) "Backup berhasil dikembalikan." else "Belum ada backup."
-            }) { Text("Restore") }
+                val ok = RwFiles.restoreBackup(activeImg, backupDir)
+                status = if (ok) "Backup ${activeImg.name} dikembalikan." else "Belum ada backup."
+            }) { Text("Restore", maxLines = 1) }
         }
 
         if (dffEntries.isNotEmpty()) {
             Spacer(Modifier.height(6.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                dffEntries.take(4).forEach { entry ->
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                label = { Text("Cari nama (mis: sweet, ballas1, fam1, torso)") }
+            )
+            Spacer(Modifier.height(4.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(filteredEntries.take(80)) { entry ->
                     FilterChip(
                         selected = selectedEntry?.name == entry.name,
                         onClick = {
                             selectedEntry = entry
-                            val raw = RwFiles.extractEntry(imgFile, entry)
+                            targetReplaceName = entry.name.removeSuffix(".dff")
+                            val raw = RwFiles.extractEntry(activeImg, entry)
                             val mesh = RwFiles.parseDffFirstMesh(raw)
                             currentMesh = mesh
                             if (mesh != null) {
@@ -162,7 +200,7 @@ fun PlayerStudioScreen() {
                                 status = "Gagal membaca mesh dari ${entry.name}"
                             }
                         },
-                        label = { Text(entry.name.removeSuffix(".dff")) }
+                        label = { Text(entry.name.removeSuffix(".dff"), maxLines = 1) }
                     )
                 }
             }
@@ -172,7 +210,7 @@ fun PlayerStudioScreen() {
         AndroidView(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(300.dp),
+                .height(310.dp),
             factory = { ctx ->
                 ViewportView(ctx).also { viewportRef = it }
             },
@@ -187,28 +225,42 @@ fun PlayerStudioScreen() {
         )
 
         Spacer(Modifier.height(6.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             ToolMode.entries.forEach { m ->
-                FilterChip(selected = mode == m, onClick = { mode = m }, label = { Text(m.name) })
+                FilterChip(
+                    selected = mode == m,
+                    onClick = { mode = m },
+                    label = { Text(m.name, maxLines = 1) }
+                )
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            FilterChip(selected = mirrorX, onClick = { mirrorX = !mirrorX }, label = { Text("Mirror X") })
-            FilterChip(selected = wireframe, onClick = { wireframe = !wireframe }, label = { Text("Wire") })
-            OutlinedButton(onClick = { viewportRef?.renderer?.undo() }) { Text("Undo") }
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            FilterChip(selected = mirrorX, onClick = { mirrorX = !mirrorX }, label = { Text("Mirror X", maxLines = 1) })
+            FilterChip(selected = wireframe, onClick = { wireframe = !wireframe }, label = { Text("Wire", maxLines = 1) })
+            OutlinedButton(onClick = { viewportRef?.renderer?.undo() }) { Text("Undo", maxLines = 1) }
+            OutlinedButton(onClick = { viewportRef?.renderer?.resetToOriginal() }) { Text("Reset", maxLines = 1) }
         }
 
         Text("Radius: ${"%.2f".format(brushRadius)}", color = Color.White)
-        Slider(value = brushRadius, onValueChange = { brushRadius = it }, valueRange = 0.05f..0.8f)
+        Slider(value = brushRadius, onValueChange = { brushRadius = it }, valueRange = 0.05f..1.0f)
         Text("Strength: ${"%.2f".format(brushStrength)}", color = Color.White)
         Slider(value = brushStrength, onValueChange = { brushStrength = it }, valueRange = 0.01f..0.3f)
 
         Spacer(Modifier.height(8.dp))
         Text("Editor Gambar → TXD", style = MaterialTheme.typography.titleSmall, color = Color.White)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Button(onClick = { imagePicker.launch("image/*") }) { Text("Pilih Gambar") }
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Button(onClick = { imagePicker.launch("image/*") }) { Text("Pilih Gambar", maxLines = 1) }
             listOf(256, 512, 1024).forEach { s ->
-                FilterChip(selected = texSize == s, onClick = { texSize = s }, label = { Text("${s}px") })
+                FilterChip(selected = texSize == s, onClick = { texSize = s }, label = { Text("${s}px", maxLines = 1) })
             }
         }
 
@@ -229,32 +281,45 @@ fun PlayerStudioScreen() {
             Slider(value = texOffsetY, onValueChange = { texOffsetY = it }, valueRange = -256f..256f)
         }
 
-        Spacer(Modifier.height(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = targetReplaceName,
+            onValueChange = { targetReplaceName = it },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            label = { Text("Simpan / Ganti NPC target (tanpa .dff, mis: fam1)") }
+        )
+
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             Button(onClick = {
-                val entry = selectedEntry ?: return@Button
                 val mesh = currentMesh ?: return@Button
+                val cleanName = targetReplaceName.trim().removeSuffix(".dff")
+                if (cleanName.isEmpty()) return@Button
                 val outDff = mesh.exportModifiedDff()
-                val f = RwFiles.saveToModLoader(gameDir, entry.name, outDff)
+                val f = RwFiles.saveToModLoader(gameDir, "$cleanName.dff", outDff)
                 adjustedBmp?.let { bmp ->
-                    val txdName = entry.name.replace(".dff", ".txd", ignoreCase = true)
-                    val txdBytes = RwFiles.buildSingleTextureTxd(entry.name.removeSuffix(".dff"), bmp)
-                    RwFiles.saveToModLoader(gameDir, txdName, txdBytes)
+                    val txdBytes = RwFiles.buildSingleTextureTxd(cleanName, bmp)
+                    RwFiles.saveToModLoader(gameDir, "$cleanName.txd", txdBytes)
                 }
-                status = "Tersimpan otomatis ke ModLoader: ${f.name}"
-            }) { Text("Simpan ModLoader") }
+                status = "Tersimpan ke ModLoader: ${f.name}"
+            }) { Text("Simpan ModLoader", maxLines = 1) }
 
             OutlinedButton(onClick = {
-                val entry = selectedEntry ?: return@OutlinedButton
                 val mesh = currentMesh ?: return@OutlinedButton
+                val cleanName = targetReplaceName.trim().removeSuffix(".dff")
+                if (cleanName.isEmpty()) return@OutlinedButton
                 val ok = RwFiles.replaceInImgWithBackup(
-                    imgFile,
+                    activeImg,
                     backupDir,
-                    entry.name,
+                    "$cleanName.dff",
                     mesh.exportModifiedDff()
                 )
-                status = if (ok) "Berhasil replace player.img (backup dibuat)." else "Gagal/ukuran melebihi slot asli."
-            }) { Text("Replace Langsung") }
+                status = if (ok) "Berhasil replace $cleanName.dff (backup dibuat)." else "Gagal / ukuran melebihi slot asli."
+            }) { Text("Replace Langsung", maxLines = 1) }
         }
     }
 }
